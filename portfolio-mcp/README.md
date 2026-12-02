@@ -7,6 +7,35 @@ Un mismo `server.py` sirve para dos modos:
 
 El modo se elige solo con variables de entorno — el mismo código, sin ramas que mantener por separado.
 
+## Herramientas (desde el 25 nov 2026: portafolio + fondo)
+
+Portafolio, sobre el Master Report (Autom.): `portfolio_list_startups`, `portfolio_get_startup_metrics`,
+`portfolio_compare_startups`, `portfolio_get_summary`, `portfolio_search_indicators`.
+
+Fondo SXF, sobre Base_Fondo_SXF_vf (ID `1hDahkgyYEP_YAy9Z4S_POG0JgGEIS5pSJSmFDvqAXf8`, compartido como Lector con la service account):
+
+| Herramienta | Pestaña | Qué devuelve |
+|---|---|---|
+| fund_get_summary | resumen | Portafolio contable / adj1 / adj2, MOIC, TVPI, DPI, IRR, NAV, caja, paid-in por trimestre |
+| fund_list_companies | empresas | Industria, alias, fecha de 1a inversión, % fully diluted, estado |
+| fund_get_investments | inversiones | Tickets: instrumento, monto, ronda, cap, descuento, step ups |
+| fund_get_valuations | valuaciones | Valor contable / adj1 / adj2 por empresa y trimestre, con totales |
+| fund_get_positions | posiciones | Costo y valor según Piedmont, con archivo fuente |
+| fund_get_capital_flows | capital_calls + contribuciones | Calls y aportes, con totales |
+| fund_get_financials | finanzas_fondo | Líneas de Piedmont (NAV, caja, commitments, Net IRR) con fuente |
+| fund_get_lp_report | reporte_lps | Invertido, FMV, gross IRR y MOIC por empresa |
+| fund_get_cash_projection | proyeccion | Supuestos, resultado y proyección semestral de caja |
+
+Las tablas del fondo se ubican buscando su encabezado (no por número de fila): se pueden agregar
+filas o columnas sin romper nada, pero si se renombra un encabezado hay que actualizar server.py.
+Convenciones: montos en USD, porcentajes e IRR en decimales (0.1 = 10%), múltiplos como número.
+
+## IDs de métricas (desde el 2 dic 2026)
+
+- Estándar: `SXF_n` (ej. `SXF_15` = Total revenue). Propias de cada startup: código de 3 letras + número (ej. `ARL_1`).
+- El catálogo completo vive en la pestaña `Metrics` del Master. Si no se puede leer, `portfolio_search_indicators` usa la lista estándar del código y no muestra las propias.
+- Un ID numérico antiguo menor a 80 se traduce a `SXF_n`. Uno desde 80 se deja tal cual: eran métricas propias (ej. 80 a 82 de Aerialoop, hoy `ARL_1` a `ARL_3`) y sin la startup no se puede saber cuál era.
+
 ---
 
 ## Parte A — Uso local (si solo quieres seguir usándolo en Desktop)

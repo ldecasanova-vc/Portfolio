@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """
 Portfolio MCP Server — Salkantay Ventures
-Lee el Master Report (Autom.) en tiempo real: Sheet1 (mensual) y Sheet2 (trimestral).
+Lee en tiempo real, solo lectura:
+  * Portafolio (herramientas portfolio_*): Master Report (Autom.), Sheet1 (mensual) y Sheet2 (trimestral).
+  * Fondo SXF (herramientas fund_*): Base_Fondo_SXF_vf (resumen, empresas, inversiones,
+    valuaciones, posiciones, capital calls, contribuciones, finanzas, reporte a LPs y proyección).
 
 Modo local (Claude Desktop): stdio, sin autenticación, credentials.json en disco.
 Modo nube (Cloud Run + conector remoto en claude.ai): HTTP + OAuth 2.1 propio,
@@ -19,7 +22,9 @@ import os
 import re
 import secrets
 import time
-from typing import Literal, Optional
+import unicodedata
+from datetime import date, datetime
+from typing import Literal, Optional, Union
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
@@ -42,6 +47,9 @@ GOOGLE_CREDENTIALS_JSON_ENV = "GOOGLE_CREDENTIALS_JSON"
 
 MASTER_SPREADSHEET_ID = "12SVOSvGTRaq0f_EyyeLDWWFsSnV1HSKTUv8hZzi5Xms"
 
+# Base_Fondo_SXF_vf (herramientas fund_*). Se puede cambiar con FUND_SPREADSHEET_ID.
+FUND_SPREADSHEET_ID = os.environ.get("FUND_SPREADSHEET_ID", "1hDahkgyYEP_YAy9Z4S_POG0JgGEIS5pSJSmFDvqAXf8")
+
 SHEET_TAB = {
     "monthly": "Sheet1",
     "quarterly": "Sheet2",
@@ -56,41 +64,65 @@ MONTH_MAP = {
     "Jul": "07", "Aug": "08", "Sep": "09", "Oct": "10", "Nov": "11", "Dec": "12",
 }
 
+# IDs de métricas (desde 02/12/2026): estándar = "SXF_n"; propias de cada startup =
+# código de 3 letras + número ("ARL_1"). El catálogo completo vive en la pestaña
+# "Metrics" del Master; esta lista es el respaldo si esa pestaña no se puede leer.
+CATALOG_TAB = "Metrics"
+
 STANDARD_INDICATORS = {
-    1:  ("Funding",    "Last funding round",            "Text"),
-    2:  ("Funding",    "Last funding round size",       "USD"),
-    3:  ("Funding",    "Last funding round date",       "YYYY-MM-DD"),
-    5:  ("Funding",    "Post-money valuation",          "USD"),
-    9:  ("Funding",    "Total equity capital raised",   "USD"),
-    10: ("Funding",    "Total debt capital raised",     "USD"),
-    11: ("Funding",    "New financing round next 12mo", "Yes/No"),
-    15: ("Financials", "Total revenue",                 "USD"),
-    18: ("Financials", "ARR",                           "USD"),
-    19: ("Financials", "ARR projection EoY",            "USD"),
-    20: ("Financials", "Gross profit",                  "USD"),
-    21: ("Financials", "EBITDA",                        "USD"),
-    22: ("Financials", "Net profit",                    "USD"),
-    28: ("Financials", "Cash position",                 "USD"),
-    29: ("Financials", "Burn rate",                     "USD"),
-    30: ("Financials", "LTV",                           "USD"),
-    31: ("Financials", "CAC",                           "USD"),
-    32: ("Employment", "Total employees",                "#"),
-    34: ("Employment", "Female employees",               "#"),
-    36: ("Employment", "Total C-level",                  "#"),
-    56: ("Employment", "Total annual wages",             "USD"),
-    62: ("Impact",     "Jobs created (cumulative)",      "#"),
-    66: ("Impact",     "Lives impacted (cumulative)",    "#"),
-    70: ("ESG",        "Scope 1 GHG emissions",          "tCO2eq"),
+    "SXF_1":  ("Funding",    "Last funding round",            "Text"),
+    "SXF_2":  ("Funding",    "Last funding round size",       "USD"),
+    "SXF_3":  ("Funding",    "Last funding round date",       "YYYY-MM-DD"),
+    "SXF_5":  ("Funding",    "Post-money valuation",          "USD"),
+    "SXF_9":  ("Funding",    "Total equity capital raised",   "USD"),
+    "SXF_10": ("Funding",    "Total debt capital raised",     "USD"),
+    "SXF_11": ("Funding",    "New financing round next 12mo", "Yes/No"),
+    "SXF_15": ("Financials", "Total revenue",                 "USD"),
+    "SXF_18": ("Financials", "ARR",                           "USD"),
+    "SXF_19": ("Financials", "ARR projection EoY",            "USD"),
+    "SXF_20": ("Financials", "Gross profit",                  "USD"),
+    "SXF_21": ("Financials", "EBITDA",                        "USD"),
+    "SXF_22": ("Financials", "Net profit",                    "USD"),
+    "SXF_28": ("Financials", "Cash position",                 "USD"),
+    "SXF_29": ("Financials", "Burn rate",                     "USD"),
+    "SXF_30": ("Financials", "LTV",                           "USD"),
+    "SXF_31": ("Financials", "CAC",                           "USD"),
+    "SXF_80": ("Financials", "Passive assets",                "USD"),
+    "SXF_32": ("Employment", "Total employees",               "#"),
+    "SXF_34": ("Employment", "Female employees",              "#"),
+    "SXF_36": ("Employment", "Total C-level",                 "#"),
+    "SXF_56": ("Employment", "Total annual wages",            "USD"),
+    "SXF_66": ("Impact",     "Lives impacted (cumulative)",   "#"),
+    "SXF_70": ("ESG",        "Scope 1 GHG emissions",         "tCO2eq"),
+    "SXF_79": ("Traction",   "Monthly active users (MAU)",    "#"),
+    "SXF_81": ("Traction",   "Paying customers",              "#"),
+    "SXF_82": ("Traction",   "New paying customers",          "#"),
 }
 
 KEY_METRICS = {
-    15: "Revenue",
-    18: "ARR",
-    28: "Cash",
-    29: "Burn Rate",
-    1:  "Funding Round",
-    32: "Employees",
+    "SXF_15": "Revenue",
+    "SXF_18": "ARR",
+    "SXF_28": "Cash",
+    "SXF_29": "Burn Rate",
+    "SXF_1":  "Funding Round",
+    "SXF_32": "Employees",
 }
+
+
+def normalize_id(raw) -> Optional[str]:
+    """Normaliza un ID de métrica a texto.
+    "SXF_15" / "sxf_15" → "SXF_15"; 15 o "15" (ID antiguo estándar, < 80) → "SXF_15".
+    Un número antiguo >= 80 era una métrica propia: se devuelve tal cual ("151")."""
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d+(\.0+)?", s):
+        n = int(float(s))
+        return f"SXF_{n}" if n < 80 else str(n)
+    return s.upper()
+
 
 # ---------------------------------------------------------------------------
 # Cliente Google Sheets — inicializado una sola vez al arrancar el servidor
@@ -516,10 +548,7 @@ def fetch_master(granularity: Literal["monthly", "quarterly"] = "quarterly") -> 
             continue
         startup = str(row[0]).strip()
         id_raw = row[1] if len(row) > 1 else None
-        try:
-            indicator_id = int(float(str(id_raw))) if id_raw not in (None, "") else None
-        except (ValueError, TypeError):
-            indicator_id = None
+        indicator_id = normalize_id(id_raw)
         category = str(row[2]).strip() if len(row) > 2 else ""
         indicator_name = str(row[3]).strip() if len(row) > 3 else ""
         unit = str(row[4]).strip() if len(row) > 4 else ""
@@ -551,7 +580,7 @@ def fetch_master(granularity: Literal["monthly", "quarterly"] = "quarterly") -> 
     return records
 
 
-def latest_value(records: list[dict], indicator_id: int, period: Optional[str] = None) -> Optional[dict]:
+def latest_value(records: list[dict], indicator_id: str, period: Optional[str] = None) -> Optional[dict]:
     matches = [r for r in records if r["indicator_id"] == indicator_id]
     if not matches:
         return None
@@ -591,8 +620,8 @@ def portfolio_list_startups() -> str:
 class GetMetricsInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     startup:      str                              = Field(..., description="Nombre de la startup (ej. 'Welli', 'Galgo')")
-    category:     Optional[str]                     = Field(default=None, description="'Funding', 'Financials', 'Employment', 'Impact', 'ESG', 'Business-Specific'")
-    indicator_id: Optional[int]                     = Field(default=None, description="ID del indicador. Ej: 15=Revenue, 18=ARR, 28=Cash, 29=Burn, 32=Employees")
+    category:     Optional[str]                     = Field(default=None, description="'Funding', 'Financials', 'Employment', 'Impact', 'ESG', 'Traction', 'Business-Specific'")
+    indicator_id: Optional[Union[str, int]]         = Field(default=None, description="ID del indicador. Ej: SXF_15=Revenue, SXF_18=ARR, SXF_28=Cash, SXF_29=Burn, SXF_32=Employees; propios: ARL_1, GLG_11. Un número antiguo (15) se traduce a SXF_15")
     period_from:  Optional[str]                     = Field(default=None, description="Período inicial (ej. '2024-01' mensual, '2024-Q3' trimestral)")
     period_to:    Optional[str]                     = Field(default=None, description="Período final (mismo formato)")
     latest_only:  bool                               = Field(default=False, description="Si True, solo devuelve el valor más reciente de cada indicador")
@@ -616,7 +645,8 @@ def portfolio_get_startup_metrics(params: GetMetricsInput) -> str:
     records = [r for r in records if r["startup"] == startup]
 
     if params.indicator_id is not None:
-        records = [r for r in records if r["indicator_id"] == params.indicator_id]
+        wanted = normalize_id(params.indicator_id)
+        records = [r for r in records if r["indicator_id"] == wanted]
     elif params.category:
         records = [r for r in records if r["category"].lower() == params.category.lower()]
 
@@ -648,7 +678,7 @@ def portfolio_get_startup_metrics(params: GetMetricsInput) -> str:
 
 class CompareInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    indicator_id:   Optional[int]                    = Field(default=None, description="ID del indicador. Ej: 15=Revenue, 18=ARR, 28=Cash, 29=Burn, 32=Employees")
+    indicator_id:   Optional[Union[str, int]]        = Field(default=None, description="ID del indicador. Ej: SXF_15=Revenue, SXF_18=ARR, SXF_28=Cash, SXF_29=Burn, SXF_32=Employees; propios: ARL_1, GLG_11. Un número antiguo (15) se traduce a SXF_15")
     indicator_name: Optional[str]                    = Field(default=None, description="Nombre parcial (ej. 'ARR', 'burn rate', 'employees')")
     period:         Optional[str]                    = Field(default=None, description="Período a comparar. Si None, usa el más reciente de cada startup.")
     startups:       Optional[list[str]]              = Field(default=None, description="Lista de startups. Si None, compara todas.")
@@ -679,7 +709,7 @@ def portfolio_compare_startups(params: CompareInput) -> str:
     ranking = []
     for name, recs in by_startup.items():
         if params.indicator_id is not None:
-            matches = [r for r in recs if r["indicator_id"] == params.indicator_id]
+            matches = [r for r in recs if r["indicator_id"] == normalize_id(params.indicator_id)]
         else:
             matches = [r for r in recs if params.indicator_name.lower() in r["indicator_name"].lower()]
         if not matches:
@@ -765,29 +795,738 @@ def portfolio_get_summary(params: SummaryInput) -> str:
 # Tool 5: Buscar indicadores
 # ---------------------------------------------------------------------------
 
+def fetch_catalog() -> list[dict]:
+    """Lee la pestaña Metrics del Master (catálogo completo, estándar y propias).
+    Columnas: ID | Alcance | Startup | Métrica | Categoría | Unidad | Agregación | Estado | ID anterior | Nota."""
+    result = SHEETS_CLIENT.values().get(
+        spreadsheetId=MASTER_SPREADSHEET_ID,
+        range=f"{CATALOG_TAB}!A2:J",
+        valueRenderOption="UNFORMATTED_VALUE",
+    ).execute()
+    out = []
+    for r in result.get("values", []):
+        r = list(r) + [""] * (10 - len(r))
+        if not str(r[0]).strip():
+            continue
+        out.append({
+            "id": str(r[0]).strip(), "scope": str(r[1]).strip(), "startup": str(r[2]).strip(),
+            "name": str(r[3]).strip(), "category": str(r[4]).strip(), "unit": str(r[5]).strip(),
+            "aggregation": str(r[6]).strip(), "status": str(r[7]).strip(),
+            "legacy_id": str(r[8]).strip(),
+        })
+    return out
+
+
 @mcp.tool(name="portfolio_search_indicators")
 def portfolio_search_indicators(
     query:    Optional[str] = None,
     category: Optional[str] = None,
+    startup:  Optional[str] = None,
+    include_inactive: bool = False,
 ) -> str:
-    """Lista indicadores estándar del portafolio con sus IDs.
+    """Lista los indicadores del catálogo del Master (pestaña Metrics) con sus IDs.
 
-    Útil para descubrir qué métricas existen antes de consultar datos.
+    Útil para descubrir qué métricas existen antes de consultar datos. Incluye las
+    estándar (SXF_n) y las propias de cada startup (código_n, ej. ARL_1).
 
     Args:
         query:    Texto a buscar en el nombre (ej. 'revenue', 'employees', 'ARR')
-        category: Filtrar por categoría ('Funding', 'Financials', 'Employment', 'Impact', 'ESG')
+        category: Filtrar por categoría ('Funding', 'Financials', 'Employment', 'Impact', 'ESG', 'Traction', 'Business-Specific')
+        startup:  Filtrar por startup (devuelve las estándar más las propias de esa startup)
+        include_inactive: Si True, incluye descontinuadas y traspasadas
 
     Returns:
-        str: JSON con [{id, category, name, unit}].
+        str: JSON con [{id, category, name, unit, startup, status, legacy_id}].
     """
+    try:
+        catalog = fetch_catalog()
+    except Exception:
+        catalog = [
+            {"id": i, "scope": "SXF", "startup": "Todas", "name": n, "category": c, "unit": u,
+             "aggregation": "", "status": "Activa", "legacy_id": i.split("_")[1]}
+            for i, (c, n, u) in STANDARD_INDICATORS.items()
+        ]
     results = [
-        {"id": ind_id, "category": cat, "name": name, "unit": unit}
-        for ind_id, (cat, name, unit) in STANDARD_INDICATORS.items()
-        if (not query    or query.lower()    in name.lower())
-        and (not category or category.lower() == cat.lower())
+        {"id": m["id"], "category": m["category"], "name": m["name"], "unit": m["unit"],
+         "startup": m["startup"], "status": m["status"], "legacy_id": m["legacy_id"]}
+        for m in catalog
+        if (include_inactive or m["status"] == "Activa")
+        and (not query    or query.lower()    in m["name"].lower())
+        and (not category or category.lower() == m["category"].lower())
+        and (not startup  or m["scope"] == "SXF" or startup.lower() == m["startup"].lower())
     ]
     return json.dumps(results, ensure_ascii=False, indent=2)
+
+
+# ---------------------------------------------------------------------------
+# FONDO SXF: lectura y parsing de Base_Fondo_SXF_vf (herramientas fund_*)
+#
+# Convenciones de los valores devueltos:
+#   * Montos en USD como número.
+#   * Porcentajes y tasas (IRR, % fully diluted, tasa anual, descuento) en
+#     decimales: 0.1 = 10%.
+#   * Múltiplos (MOIC, TVPI, DPI, step ups) como número: 1.36 = 1.36x.
+#   * Periodos como 'AAAA-QN' (ej. '2026-Q3'); fechas como 'AAAA-MM-DD'.
+#   * Los campos vacíos en el Sheet se omiten.
+# ---------------------------------------------------------------------------
+
+DATE_FMT_NOTE = (
+    "Montos en USD; porcentajes, IRR y tasas en decimales (0.1 = 10%); "
+    "múltiplos como número (1.36 = 1.36x). Campos vacíos se omiten."
+)
+
+
+def read_tab(tab: str) -> list[list]:
+    """Lee una pestaña completa con valores sin formato y fechas como texto."""
+    result = SHEETS_CLIENT.values().get(
+        spreadsheetId=FUND_SPREADSHEET_ID,
+        range=f"'{tab}'",
+        valueRenderOption="UNFORMATTED_VALUE",
+        dateTimeRenderOption="FORMATTED_STRING",
+    ).execute()
+    return result.get("values", [])
+
+
+def norm(text) -> str:
+    """Minúsculas, sin tildes ni espacios sobrantes, para comparar encabezados y nombres."""
+    s = unicodedata.normalize("NFKD", str(text)).encode("ascii", "ignore").decode()
+    return re.sub(r"\s+", " ", s).strip().lower()
+
+
+def cell(row: list, j: int):
+    return row[j] if j < len(row) else None
+
+
+def is_blank(v) -> bool:
+    return v is None or (isinstance(v, str) and not v.strip())
+
+
+def to_num(v) -> Optional[float]:
+    """Convierte a número. Acepta números y también textos como '$1,000.00',
+    '4.9%', '1.36x' o '(174,614)', por si alguna celda está guardada como texto."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = str(v).strip()
+    if not s or s in ("-", "—", "–"):
+        return None
+    neg = s.startswith("(") and s.endswith(")")
+    s = s.strip("()").replace("$", "").replace(",", "").replace("US", "").strip()
+    pct = s.endswith("%")
+    s = s.rstrip("%x").strip()
+    try:
+        n = float(s)
+    except ValueError:
+        return None
+    if pct:
+        n /= 100
+    return -n if neg else n
+
+
+def tidy(n: Optional[float]):
+    """Redondea para que el JSON no arrastre ruido de punto flotante."""
+    if n is None:
+        return None
+    r = round(n, 6)
+    return int(r) if r == int(r) and abs(r) < 1e15 else r
+
+
+def to_text(v) -> Optional[str]:
+    if is_blank(v):
+        return None
+    if isinstance(v, float) and v == int(v):
+        return str(int(v))
+    return str(v).strip()
+
+
+def to_iso_date(v) -> Optional[str]:
+    """'2020-01-05', '1/5/2020' (M/D/AAAA) o '01-Jul-26' -> '2020-01-05'."""
+    s = to_text(v)
+    if not s:
+        return None
+    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%d-%b-%y", "%d-%b-%Y", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(s, fmt).date().isoformat()
+        except ValueError:
+            continue
+    return s
+
+
+def quarter_of(iso: Optional[str]) -> Optional[str]:
+    try:
+        d = date.fromisoformat(iso)
+    except (TypeError, ValueError):
+        return None
+    return f"{d.year}-Q{(d.month - 1) // 3 + 1}"
+
+
+def find_row(raw: list[list], first_cell: str, start: int = 0) -> Optional[int]:
+    target = norm(first_cell)
+    for i in range(start, len(raw)):
+        if raw[i] and norm(raw[i][0]) == target:
+            return i
+    return None
+
+
+def read_table(
+    tab: str,
+    first_header: str,
+    numeric: set[str] = frozenset(),
+    dates: set[str] = frozenset(),
+    rename: Optional[dict[str, str]] = None,
+    stop_at_blank: bool = False,
+    raw: Optional[list[list]] = None,
+) -> list[dict]:
+    """Lee una tabla cuya fila de encabezado empieza con `first_header`.
+    La fila se ubica buscando ese texto, no por número de fila."""
+    raw = raw if raw is not None else read_tab(tab)
+    idx = find_row(raw, first_header)
+    if idx is None:
+        raise RuntimeError(f"No se encontró el encabezado '{first_header}' en la pestaña '{tab}'.")
+    rename = rename or {}
+    header = []
+    for h in raw[idx]:
+        name = str(h).strip()
+        header.append(rename.get(name, name))
+
+    rows = []
+    for row in raw[idx + 1:]:
+        if all(is_blank(c) for c in row):
+            if stop_at_blank:
+                break
+            continue
+        rec = {}
+        for j, h in enumerate(header):
+            if not h:
+                continue
+            v = cell(row, j)
+            if h in numeric:
+                val = tidy(to_num(v))
+            elif h in dates:
+                val = to_iso_date(v)
+            else:
+                val = to_text(v)
+            if val is not None:
+                rec[h] = val
+        if rec:
+            rows.append(rec)
+    return rows
+
+
+def dumps(obj) -> str:
+    return json.dumps(obj, ensure_ascii=False, indent=2)
+
+
+# --- Empresas y alias -------------------------------------------------------
+
+def load_companies() -> list[dict]:
+    return read_table(
+        "empresas", "empresa",
+        numeric={"pct_fully_diluted"}, dates={"fecha_1a_inversion"},
+    )
+
+
+def resolve_company(name: str, companies: list[dict]) -> tuple[Optional[str], list[str]]:
+    """Devuelve (nombre oficial, sugerencias). Acepta el nombre o el alias
+    de la pestaña empresas (ej. 'Lengio' -> 'Slang', 'Betterfly' -> 'Minu')."""
+    target = norm(name)
+    for c in companies:
+        aliases = [c.get("empresa", "")] + re.split(r"[,/;]", c.get("alias", "") or "")
+        if any(norm(a) == target for a in aliases if a):
+            return c["empresa"], []
+    suggestions = [
+        c["empresa"] for c in companies
+        if target in norm(c.get("empresa", "")) or target in norm(c.get("alias", "") or "")
+    ]
+    return None, suggestions
+
+
+def company_filter(name: Optional[str]):
+    """Devuelve (empresa_oficial, error_json). Si name es None, (None, None)."""
+    if not name:
+        return None, None
+    official, sugg = resolve_company(name, load_companies())
+    if official is None:
+        return None, dumps({"error": f"Empresa '{name}' no encontrada en la pestaña empresas.", "sugerencias": sugg})
+    return official, None
+
+
+def same_company(value: Optional[str], official: str) -> bool:
+    return norm(value or "") == norm(official)
+
+
+def in_range(period: Optional[str], p_from: Optional[str], p_to: Optional[str]) -> bool:
+    if not period:
+        return not (p_from or p_to)
+    if p_from and period < p_from:
+        return False
+    if p_to and period > p_to:
+        return False
+    return True
+
+
+def sum_field(rows: list[dict], field: str):
+    vals = [r[field] for r in rows if isinstance(r.get(field), (int, float))]
+    return tidy(sum(vals)) if vals else None
+
+
+
+
+# ---------------------------------------------------------------------------
+# Tool 1: Resumen del fondo por periodo (pestaña resumen)
+# ---------------------------------------------------------------------------
+
+class FundSummaryInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    period_from: Optional[str] = Field(default=None, description="Periodo inicial 'AAAA-QN'")
+    period_to: Optional[str] = Field(default=None, description="Periodo final 'AAAA-QN'")
+    latest_only: bool = Field(default=False, description="Si True, solo el último periodo con portafolio valorizado")
+    include_definitions: bool = Field(default=False, description="Si True, incluye la definición y la fuente de cada columna")
+
+
+@mcp.tool(name="fund_get_summary")
+def fund_get_summary(params: FundSummaryInput) -> str:
+    """Resumen trimestral del fondo SXF (pestaña resumen de Base_Fondo_SXF_vf): portafolio
+    contable, ajustado 1 y ajustado 2; MOIC, TVPI, DPI, Net IRR y Gross IRR (cada uno en
+    versión contable, ajustado 1 y ajustado 2); fin del periodo, invertido en startups,
+    NAV, caja SVB, otros activos netos, paid-in y distribuciones.
+
+    Ajustado 1 = posiciones valorizadas con rondas internas y valuation caps.
+    Ajustado 2 = posiciones valorizadas con los múltiplos internos de SXF.
+    Usa include_definitions=True para ver cómo se calcula cada columna.
+
+    Returns:
+        str: JSON con {periodos: [...], definiciones?: [...], nota}.
+    """
+    raw = read_tab("resumen")
+    rows = read_table(
+        "resumen", "Periodo", raw=raw, stop_at_blank=True,
+        numeric={
+            "Portafolio contable", "Portafolio ajustado 1", "Portafolio ajustado 2",
+            "MOIC", "MOIC ajustado 1", "MOIC ajustado 2",
+            "TVPI", "TVPI ajustado 1", "TVPI ajustado 2", "DPI",
+            "Net IRR", "Net IRR ajustado 1", "Net IRR ajustado 2",
+            "Gross IRR", "Gross IRR ajustado 1", "Gross IRR ajustado 2",
+            "Invertido en startups", "NAV", "Caja SVB", "Otros activos netos",
+            "Paid-in", "Distribuciones",
+        },
+        dates={"Fin del periodo"},
+        rename={"Calculos": "", "Cálculos": ""},
+    )
+    # La pestaña repite 'Portafolio contable' como insumo; read_table se queda con el último valor, que es el mismo.
+    rows = [r for r in rows if in_range(r.get("Periodo"), params.period_from, params.period_to)]
+    if params.latest_only:
+        valued = [r for r in rows if r.get("Portafolio contable") is not None or r.get("NAV") is not None]
+        rows = valued[-1:] if valued else rows[-1:]
+
+    out = {"periodos": rows, "nota": DATE_FMT_NOTE}
+
+    if params.include_definitions:
+        idx = find_row(raw, "Columna")
+        defs = []
+        if idx is not None:
+            for row in raw[idx + 1:]:
+                if all(is_blank(c) for c in row):
+                    break
+                d = {"columna": to_text(cell(row, 0)), "calculo": to_text(cell(row, 1)), "fuente": to_text(cell(row, 8))}
+                defs.append({k: v for k, v in d.items() if v})
+        out["definiciones"] = defs
+    return dumps(out)
+
+
+# ---------------------------------------------------------------------------
+# Tool 2: Empresas del portafolio del fondo (pestaña empresas)
+# ---------------------------------------------------------------------------
+
+class CompaniesInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    estado: Optional[str] = Field(default=None, description="Filtrar por estado (ej. 'Activa', 'Baja')")
+    industria: Optional[str] = Field(default=None, description="Filtrar por industria (ej. 'Fintech', 'SaaS')")
+
+
+@mcp.tool(name="fund_list_companies")
+def fund_list_companies(params: CompaniesInput) -> str:
+    """Lista las empresas en las que invirtió el fondo SXF (pestaña empresas): nombre, alias
+    (nombre anterior o de marca), industria, fecha de primera inversión, % fully diluted
+    actual del fondo (decimal) y estado.
+
+    Returns:
+        str: JSON con {total, empresas: [...]}.
+    """
+    rows = load_companies()
+    if params.estado:
+        rows = [r for r in rows if norm(r.get("estado", "")) == norm(params.estado)]
+    if params.industria:
+        rows = [r for r in rows if norm(params.industria) in norm(r.get("industria", ""))]
+    return dumps({"total": len(rows), "empresas": rows, "nota": DATE_FMT_NOTE})
+
+
+# ---------------------------------------------------------------------------
+# Tool 3: Inversiones (pestaña inversiones)
+# ---------------------------------------------------------------------------
+
+class InvestmentsInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    empresa: Optional[str] = Field(default=None, description="Empresa o alias. Si None, todas")
+    instrumento: Optional[str] = Field(default=None, description="Texto a buscar en el instrumento (ej. 'SAFE', 'Note', 'Equity')")
+    date_from: Optional[str] = Field(default=None, description="Fecha inicial 'AAAA-MM-DD'")
+    date_to: Optional[str] = Field(default=None, description="Fecha final 'AAAA-MM-DD'")
+
+
+@mcp.tool(name="fund_get_investments")
+def fund_get_investments(params: InvestmentsInput) -> str:
+    """Tickets invertidos por el fondo SXF (pestaña inversiones): empresa, instrumento, monto,
+    fecha, ronda, tasa anual y vencimiento (notas), tamaño de ronda, valuation cap, descuento,
+    pre money, post money, step up contable, step up ajustado 1 y % fully diluted post.
+
+    Returns:
+        str: JSON con {total_monto_usd, n_inversiones, inversiones: [...]}.
+    """
+    official, err = company_filter(params.empresa)
+    if err:
+        return err
+    rows = read_table(
+        "inversiones", "id",
+        numeric={"id", "monto_usd", "tasa_anual", "tamano_ronda_usd", "valuation_cap_usd", "descuento",
+                 "pre_money_usd", "post_money_usd", "step_up_contable", "step_up_adj1", "pct_fully_diluted_post"},
+        dates={"fecha", "vencimiento"},
+    )
+    if official:
+        rows = [r for r in rows if same_company(r.get("empresa"), official)]
+    if params.instrumento:
+        rows = [r for r in rows if norm(params.instrumento) in norm(r.get("instrumento", ""))]
+    if params.date_from:
+        rows = [r for r in rows if r.get("fecha", "") >= params.date_from]
+    if params.date_to:
+        rows = [r for r in rows if r.get("fecha", "9999") <= params.date_to]
+    return dumps({
+        "total_monto_usd": sum_field(rows, "monto_usd"),
+        "n_inversiones": len(rows),
+        "inversiones": rows,
+        "nota": DATE_FMT_NOTE,
+    })
+
+
+# ---------------------------------------------------------------------------
+# Tools 4 y 5: Valuaciones y posiciones por periodo
+# ---------------------------------------------------------------------------
+
+class PeriodCompanyInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    empresa: Optional[str] = Field(default=None, description="Empresa o alias")
+    periodo: Optional[str] = Field(default=None, description="Periodo exacto 'AAAA-QN'")
+    period_from: Optional[str] = Field(default=None, description="Periodo inicial 'AAAA-QN'")
+    period_to: Optional[str] = Field(default=None, description="Periodo final 'AAAA-QN'")
+
+
+def filter_by_period_company(rows: list[dict], params: PeriodCompanyInput, official: Optional[str]) -> tuple[list[dict], str]:
+    """Regla: con periodo o rango, filtra por eso. Sin periodo y con empresa, devuelve
+    toda la historia de la empresa. Sin periodo ni empresa, devuelve el último periodo."""
+    if official:
+        rows = [r for r in rows if same_company(r.get("empresa"), official)]
+    if params.periodo:
+        rows = [r for r in rows if r.get("periodo") == params.periodo]
+        scope = f"periodo {params.periodo}"
+    elif params.period_from or params.period_to:
+        rows = [r for r in rows if in_range(r.get("periodo"), params.period_from, params.period_to)]
+        scope = f"rango {params.period_from or 'inicio'} a {params.period_to or 'último'}"
+    elif official:
+        scope = "toda la historia de la empresa"
+    else:
+        latest = max((r.get("periodo", "") for r in rows), default=None)
+        rows = [r for r in rows if r.get("periodo") == latest]
+        scope = f"último periodo disponible ({latest})"
+    rows.sort(key=lambda r: (r.get("periodo", ""), r.get("empresa", "")))
+    return rows, scope
+
+
+def totals_by_period(rows: list[dict], fields: list[str]) -> dict:
+    out: dict[str, dict] = {}
+    for p in sorted({r.get("periodo") for r in rows if r.get("periodo")}):
+        sub = [r for r in rows if r.get("periodo") == p]
+        out[p] = {f: sum_field(sub, f) for f in fields}
+    return out
+
+
+@mcp.tool(name="fund_get_valuations")
+def fund_get_valuations(params: PeriodCompanyInput) -> str:
+    """Valuaciones de las posiciones del fondo SXF por empresa y trimestre (pestaña
+    valuaciones): monto invertido, % fully diluted, ARR, valor de la posición contable,
+    ajustado 1 y ajustado 2, valuación de compañía implícita en adj 2, múltiplo implícito
+    sobre ARR, regla aplicada en adj 2 y si fue manual.
+
+    Sin periodo ni empresa devuelve el último trimestre; con empresa y sin periodo, toda su
+    historia. Incluye totales por periodo (suman igual que el portafolio de la pestaña resumen).
+
+    Returns:
+        str: JSON con {alcance, totales_por_periodo, valuaciones: [...]}.
+    """
+    official, err = company_filter(params.empresa)
+    if err:
+        return err
+    rows = read_table(
+        "valuaciones", "-", rename={"-": "id"},
+        numeric={"id", "inversion_usd", "pct_fully_diluted", "arr_usd", "valuation_cont_usd",
+                 "valuation_adj1_usd", "valuation_adj2_usd", "company_valuation_adj2_usd", "multiplo_implicito"},
+    )
+    rows, scope = filter_by_period_company(rows, params, official)
+    return dumps({
+        "alcance": scope,
+        "totales_por_periodo": totals_by_period(
+            rows, ["inversion_usd", "valuation_cont_usd", "valuation_adj1_usd", "valuation_adj2_usd"]),
+        "valuaciones": rows,
+        "nota": DATE_FMT_NOTE,
+    })
+
+
+@mcp.tool(name="fund_get_positions")
+def fund_get_positions(params: PeriodCompanyInput) -> str:
+    """Posiciones del fondo SXF según los estados financieros de Piedmont (pestaña
+    posiciones): por trimestre y empresa, instrumento, descripción, costo, valor y el
+    archivo de Piedmont del que salió.
+
+    Sin periodo ni empresa devuelve el último trimestre; con empresa y sin periodo, toda su
+    historia. Incluye totales de costo y valor por periodo.
+
+    Returns:
+        str: JSON con {alcance, totales_por_periodo, posiciones: [...]}.
+    """
+    official, err = company_filter(params.empresa)
+    if err:
+        return err
+    rows = read_table("posiciones", "id", numeric={"id", "costo_usd", "valor_usd"})
+    rows, scope = filter_by_period_company(rows, params, official)
+    return dumps({
+        "alcance": scope,
+        "totales_por_periodo": totals_by_period(rows, ["costo_usd", "valor_usd"]),
+        "posiciones": rows,
+        "nota": DATE_FMT_NOTE,
+    })
+
+
+# ---------------------------------------------------------------------------
+# Tool 6: Capital calls y contribuciones
+# ---------------------------------------------------------------------------
+
+class FlowsInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    period_from: Optional[str] = Field(default=None, description="Periodo inicial 'AAAA-QN'")
+    period_to: Optional[str] = Field(default=None, description="Periodo final 'AAAA-QN'")
+    tipo: Optional[str] = Field(default=None, description="Filtrar contribuciones por tipo (ej. 'Aporte')")
+
+
+@mcp.tool(name="fund_get_capital_flows")
+def fund_get_capital_flows(params: FlowsInput) -> str:
+    """Flujos de capital del fondo SXF a nivel fondo (no por LP): capital calls emitidos
+    (pestaña capital_calls: nombre, monto, fecha) y contribuciones recibidas (pestaña
+    contribuciones: fecha efectiva, monto, periodo, tipo y archivo fuente de Piedmont).
+
+    Returns:
+        str: JSON con {capital_calls, total_capital_calls_usd, contribuciones,
+        total_contribuciones_por_tipo}.
+    """
+    calls = read_table("capital_calls", "id", numeric={"id", "monto_usd"}, dates={"fecha"})
+    for c in calls:
+        q = quarter_of(c.get("fecha"))
+        if q:
+            c["periodo"] = q
+    contribs = read_table("contribuciones", "id", numeric={"id", "monto_usd"}, dates={"fecha_efectiva"})
+
+    calls = [c for c in calls if in_range(c.get("periodo"), params.period_from, params.period_to)]
+    contribs = [c for c in contribs if in_range(c.get("periodo"), params.period_from, params.period_to)]
+    if params.tipo:
+        contribs = [c for c in contribs if norm(c.get("tipo", "")) == norm(params.tipo)]
+
+    by_type: dict[str, float] = {}
+    for c in contribs:
+        if isinstance(c.get("monto_usd"), (int, float)):
+            t = c.get("tipo", "Sin tipo")
+            by_type[t] = by_type.get(t, 0) + c["monto_usd"]
+
+    return dumps({
+        "total_capital_calls_usd": sum_field(calls, "monto_usd"),
+        "capital_calls": calls,
+        "total_contribuciones_por_tipo": {k: tidy(v) for k, v in by_type.items()},
+        "contribuciones": contribs,
+        "nota": DATE_FMT_NOTE,
+    })
+
+
+# ---------------------------------------------------------------------------
+# Tool 7: Finanzas del fondo (pestaña finanzas_fondo)
+# ---------------------------------------------------------------------------
+
+class FinancialsInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    periodo: Optional[str] = Field(default=None, description="Periodo exacto 'AAAA-QN'. Si nada de periodo, el último disponible")
+    period_from: Optional[str] = Field(default=None, description="Periodo inicial 'AAAA-QN'")
+    period_to: Optional[str] = Field(default=None, description="Periodo final 'AAAA-QN'")
+    linea: Optional[str] = Field(default=None, description="Texto a buscar en la línea (ej. 'NAV', 'Cash', 'Commitment', 'IRR')")
+
+
+@mcp.tool(name="fund_get_financials")
+def fund_get_financials(params: FinancialsInput) -> str:
+    """Líneas financieras del fondo SXF por trimestre tomadas de los reportes de Piedmont
+    (pestaña finanzas_fondo): NAV (Residual Value), Total Partners Capital, valor contable del
+    portafolio, Cash SVB, Net Income del trimestre, Change in Unrealized Gain/(Loss),
+    Commitment total, Outstanding Commitment y Net IRR, cada una con su archivo y celda fuente.
+
+    Sin periodo ni linea devuelve el último trimestre; con linea y sin periodo, toda su historia.
+
+    Returns:
+        str: JSON con {alcance, lineas: [...]}.
+    """
+    rows = read_table("finanzas_fondo", "id", numeric={"id", "valor_usd"})
+    if params.linea:
+        rows = [r for r in rows if norm(params.linea) in norm(r.get("linea", ""))]
+    if params.periodo:
+        rows = [r for r in rows if r.get("periodo") == params.periodo]
+        scope = f"periodo {params.periodo}"
+    elif params.period_from or params.period_to:
+        rows = [r for r in rows if in_range(r.get("periodo"), params.period_from, params.period_to)]
+        scope = f"rango {params.period_from or 'inicio'} a {params.period_to or 'último'}"
+    elif params.linea:
+        scope = "toda la historia de la línea"
+    else:
+        latest = max((r.get("periodo", "") for r in rows), default=None)
+        rows = [r for r in rows if r.get("periodo") == latest]
+        scope = f"último periodo disponible ({latest})"
+    rows.sort(key=lambda r: (r.get("periodo", ""), r.get("linea", "")))
+    return dumps({"alcance": scope, "lineas": rows, "nota": DATE_FMT_NOTE})
+
+
+# ---------------------------------------------------------------------------
+# Tool 8: Reporte a LPs (pestaña reporte_lps)
+# ---------------------------------------------------------------------------
+
+class LPReportInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    empresa: Optional[str] = Field(default=None, description="Empresa o alias. Si None, todas")
+
+
+@mcp.tool(name="fund_get_lp_report")
+def fund_get_lp_report(params: LPReportInput) -> str:
+    """Tabla del reporte a LPs del fondo SXF (pestaña reporte_lps) para el periodo que esté
+    cargado en la pestaña: por empresa, monto invertido, fair market value, gross IRR y MOIC.
+    Incluye totales de invertido y FMV, y el MOIC agregado calculado por el MCP (FMV total
+    entre invertido total).
+
+    Returns:
+        str: JSON con {periodo, fin_del_periodo, totales, empresas: [...]}.
+    """
+    official, err = company_filter(params.empresa)
+    if err:
+        return err
+    raw = read_tab("reporte_lps")
+    header_idx = find_row(raw, "empresa")
+    meta = {}
+    for row in raw[: header_idx if header_idx is not None else 0]:
+        k, v = to_text(cell(row, 0)), cell(row, 1)
+        if k and not is_blank(v):
+            meta[norm(k).replace(" ", "_")] = to_iso_date(v) if "fin" in norm(k) else to_text(v)
+    rows = read_table(
+        "reporte_lps", "empresa", raw=raw, stop_at_blank=True,
+        numeric={"monto_invertido_usd", "fair_market_value_usd", "gross_irr", "moic"},
+    )
+    if official:
+        rows = [r for r in rows if same_company(r.get("empresa"), official)]
+    invested = sum_field(rows, "monto_invertido_usd")
+    fmv = sum_field(rows, "fair_market_value_usd")
+    return dumps({
+        "periodo": meta.get("periodo"),
+        "fin_del_periodo": meta.get("fin_del_periodo"),
+        "totales": {
+            "monto_invertido_usd": invested,
+            "fair_market_value_usd": fmv,
+            "moic_agregado_calculado": tidy(fmv / invested) if invested and fmv is not None else None,
+        },
+        "empresas": rows,
+        "nota": DATE_FMT_NOTE,
+    })
+
+
+# ---------------------------------------------------------------------------
+# Tool 9: Proyección de caja y vida del fondo (pestaña proyeccion)
+# ---------------------------------------------------------------------------
+
+class ProjectionInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    seccion: Literal["todo", "supuestos", "resultado", "proyeccion"] = Field(
+        default="todo", description="Bloque a devolver: supuestos, resultado, proyeccion semestral o todo")
+
+
+def clean_value(v):
+    """Números como número; textos numéricos guardados como texto también; el resto como texto."""
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return tidy(float(v))
+    s = to_text(v)
+    if s is None:
+        return None
+    if re.fullmatch(r"\(?-?\$?[\d,]+(\.\d+)?%?x?\)?", s):
+        return tidy(to_num(s))
+    return s
+
+
+@mcp.tool(name="fund_get_cash_projection")
+def fund_get_cash_projection(params: ProjectionInput) -> str:
+    """Proyección de caja y vida del fondo SXF (pestaña proyeccion). Lee el escenario que esté
+    cargado en el Sheet; el MCP no cambia supuestos.
+
+    supuestos: fecha de corte, caja SVB, commitments, paid-in, unfunded, capital por cobrar,
+    base y tasa del management fee, plazo del fondo y extensiones (LPA 2.6), si se cobra fee
+    en la extensión, gastos operativos por semestre, crecimiento y cash reserve, con su fuente.
+    resultado: recursos totales, gasto anual, años de cobertura, fecha en que se acaba la
+    caja, recursos al fin del plazo y si alcanzan.
+    proyeccion: tabla semestral (S2-2026 en adelante) con supuestos por semestre, base y días
+    del management fee, flujo de caja, unfunded, faltante y recursos disponibles.
+
+    Returns:
+        str: JSON con {supuestos, resultado, proyeccion: {semestres, filas}} según seccion.
+    """
+    raw = read_tab("proyeccion")
+    i_sup = find_row(raw, "SUPUESTOS")
+    i_res = find_row(raw, "RESULTADO")
+    i_proj = find_row(raw, "PROYECCION SEMESTRAL")
+    if None in (i_sup, i_res, i_proj):
+        return dumps({"error": "No se encontraron los bloques SUPUESTOS, RESULTADO y PROYECCIÓN SEMESTRAL en la pestaña proyeccion."})
+
+    def kv_block(start: int, end: int) -> list[dict]:
+        out = []
+        for row in raw[start + 1:end]:
+            concepto = to_text(cell(row, 0))
+            if not concepto:
+                continue
+            item = {"concepto": concepto, "valor": clean_value(cell(row, 1)), "nota": to_text(cell(row, 2))}
+            out.append({k: v for k, v in item.items() if v is not None})
+        return out
+
+    out: dict = {}
+    if params.seccion in ("todo", "supuestos"):
+        out["supuestos"] = kv_block(i_sup, i_res)
+    if params.seccion in ("todo", "resultado"):
+        out["resultado"] = kv_block(i_res, i_proj)
+    if params.seccion in ("todo", "proyeccion"):
+        header = raw[i_proj]
+        semesters = {j: to_text(header[j]) for j in range(1, len(header)) if to_text(header[j])}
+        filas, grupo = [], None
+        for row in raw[i_proj + 1:]:
+            concepto = to_text(cell(row, 0))
+            if not concepto:
+                continue
+            values = {s: clean_value(cell(row, j)) for j, s in semesters.items()}
+            if all(v is None for v in values.values()):
+                grupo = concepto  # fila de subtítulo (ej. 'Flujo de caja')
+                continue
+            if concepto.startswith(("Inicio del semestre", "Fin del semestre")):
+                values = {s: to_iso_date(cell(row, j)) for j, s in semesters.items()}
+            fila = {"concepto": concepto, "valores": values}
+            if grupo:
+                fila["grupo"] = grupo
+            filas.append(fila)
+        out["proyeccion"] = {"semestres": list(semesters.values()), "filas": filas}
+    out["nota"] = "Montos en USD; tasas en decimales (0.025 = 2.5%). Escenario según las celdas de supuestos del Sheet al momento de la consulta."
+    return dumps(out)
 
 
 # ---------------------------------------------------------------------------

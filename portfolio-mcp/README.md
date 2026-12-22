@@ -1,4 +1,4 @@
-# Portfolio MCP — Salkantay Ventures (v3, nube + local)
+# SXF MCP — Salkantay Ventures (portafolio + fondo; servicio de Cloud Run: portfolio-mcp)
 
 Un mismo `server.py` sirve para dos modos:
 
@@ -25,6 +25,7 @@ Fondo SXF, sobre Base_Fondo_SXF_vf (ID `1hDahkgyYEP_YAy9Z4S_POG0JgGEIS5pSJSmFDvq
 | fund_get_financials | finanzas_fondo | Líneas de Piedmont (NAV, caja, commitments, Net IRR) con fuente |
 | fund_get_lp_report | reporte_lps | Invertido, FMV, gross IRR y MOIC por empresa |
 | fund_get_cash_projection | proyeccion | Supuestos, resultado y proyección semestral de caja |
+| fund_get_exit_scenarios | exits_historico / exits_supuestos | Escenarios de exit guardados por trimestre (1 = fin 2029, 2 = 2030, 3 = 2031): total del fondo y detalle por empresa, o los supuestos. No lee exits_esc1/2/3 ni exits_resumen |
 
 Las tablas del fondo se ubican buscando su encabezado (no por número de fila): se pueden agregar
 filas o columnas sin romper nada, pero si se renombra un encabezado hay que actualizar server.py.

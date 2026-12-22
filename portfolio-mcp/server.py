@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Portfolio MCP Server — Salkantay Ventures
+SXF MCP Server — Salkantay Ventures (portafolio + fondo SXF)
 Lee en tiempo real, solo lectura:
   * Portafolio (herramientas portfolio_*): Master Report (Autom.), Sheet1 (mensual) y Sheet2 (trimestral).
   * Fondo SXF (herramientas fund_*): Base_Fondo_SXF_vf (resumen, empresas, inversiones,
@@ -312,7 +312,7 @@ if HTTP_MODE:
             <!DOCTYPE html>
             <html>
             <head>
-                <title>Portfolio MCP — Salkantay Ventures</title>
+                <title>SXF MCP — Salkantay Ventures</title>
                 <style>
                     body {{ font-family: -apple-system, Arial, sans-serif; max-width: 420px; margin: 60px auto; padding: 0 20px; }}
                     .form-group {{ margin-bottom: 14px; }}
@@ -322,7 +322,7 @@ if HTTP_MODE:
                 </style>
             </head>
             <body>
-                <h2>Portfolio MCP</h2>
+                <h2>SXF MCP</h2>
                 <p>Ingresa tus credenciales para autorizar el acceso desde claude.ai.</p>
                 <form action="{PUBLIC_URL}/login/callback" method="post">
                     <input type="hidden" name="state" value="{state}">
@@ -445,7 +445,7 @@ if HTTP_MODE:
 
     oauth_provider = SimpleOAuthProvider()
     mcp = FastMCP(
-        "portfolio_mcp",
+        "sxf_mcp",
         icons=ICONS,
         auth_server_provider=oauth_provider,
         auth=AuthSettings(
@@ -487,7 +487,7 @@ if HTTP_MODE:
         return Response(ICON_FILE.read_bytes(), media_type="image/png")
 
 else:
-    mcp = FastMCP("portfolio_mcp", icons=ICONS)
+    mcp = FastMCP("sxf_mcp", icons=ICONS)
 
 # ---------------------------------------------------------------------------
 # Helpers de parsing
@@ -1527,6 +1527,189 @@ def fund_get_cash_projection(params: ProjectionInput) -> str:
         out["proyeccion"] = {"semestres": list(semesters.values()), "filas": filas}
     out["nota"] = "Montos en USD; tasas en decimales (0.025 = 2.5%). Escenario según las celdas de supuestos del Sheet al momento de la consulta."
     return dumps(out)
+
+
+# ---------------------------------------------------------------------------
+# Tool 10 (fondo): Escenarios de exit guardados (exits_historico y exits_supuestos)
+#
+# Solo lee las pestañas congeladas. NO lee exits_esc1/2/3 ni exits_resumen:
+# son el modelo vivo y cambian cada vez que alguien mueve un supuesto.
+# ---------------------------------------------------------------------------
+
+# Columnas por clave interna -> inicio normalizado del encabezado en el Sheet.
+# Se compara por prefijo para tolerar textos como "Múltiplo de exit (vacío = sector)".
+EXITS_HIST_COLS = {
+    "trimestre": "trimestre", "fecha_guardado": "fecha de guardado", "escenario": "escenario",
+    "anio_fin_fondo": "ano fin del fondo", "nivel": "nivel", "empresa": "empresa",
+    "resultado": "resultado", "anio_exit": "ano de exit", "inversion": "inversion",
+    "valor_adj2": "valor adj 2", "proceeds": "proceeds", "moic": "moic",
+    "dpi_final": "dpi final", "tvpi_final": "tvpi final", "gross_irr": "gross irr",
+    "net_irr": "net irr", "comentario": "comentario",
+}
+EXITS_SUP_COLS = {
+    "trimestre": "trimestre", "escenario": "escenario", "empresa": "empresa",
+    "resultado": "resultado", "anio_exit": "ano de exit", "crecimiento_anual_arr": "crecimiento anual arr",
+    "multiplo_exit": "multiplo de exit", "dilucion_esperada": "dilucion esperada",
+    "valor_exit_compania": "valor de exit de la compania", "comentario": "comentario",
+}
+EXITS_NUMERIC = {"escenario", "anio_fin_fondo", "anio_exit", "inversion", "valor_adj2", "proceeds", "moic",
+                 "dpi_final", "tvpi_final", "gross_irr", "net_irr", "crecimiento_anual_arr",
+                 "multiplo_exit", "dilucion_esperada", "valor_exit_compania"}
+EXITS_DESC = {2029: "Sin extensión (fin 2029)", 2030: "+1 año de extensión (fin 2030)", 2031: "+2 años de extensión (fin 2031)"}
+
+
+def read_keyed_table(tab: str, cols: dict[str, str]) -> list[dict]:
+    """Lee una pestaña con encabezados en la fila 1 y devuelve filas con claves internas."""
+    raw = read_tab(tab)
+    if not raw:
+        return []
+    header = [norm(h) for h in raw[0]]
+    col_idx = {}
+    for key, prefix in cols.items():
+        j = next((i for i, h in enumerate(header) if h.startswith(prefix)), None)
+        if j is not None:
+            col_idx[key] = j
+    missing = [k for k in ("trimestre", "escenario", "empresa") if k not in col_idx]
+    if missing:
+        raise RuntimeError(f"Faltan columnas {missing} en la pestaña '{tab}'.")
+    rows = []
+    for row in raw[1:]:
+        if all(is_blank(c) for c in row):
+            continue
+        rec = {}
+        for key, j in col_idx.items():
+            v = cell(row, j)
+            if key in EXITS_NUMERIC:
+                val = tidy(to_num(v))
+            elif key == "fecha_guardado":
+                val = to_iso_date(v)
+            else:
+                val = to_text(v)
+            if val is not None:
+                rec[key] = val
+        if rec.get("trimestre"):
+            rows.append(rec)
+    return rows
+
+
+def company_matcher(official: str, companies: list[dict]):
+    """Devuelve una función que reconoce una empresa por su nombre oficial o cualquier alias
+    (las pestañas de exits pueden usar el alias, por ejemplo 'Betterfly' para 'Minu')."""
+    def check(name: Optional[str]) -> bool:
+        if not name:
+            return False
+        resolved, _ = resolve_company(name, companies)
+        return norm(resolved or name) == norm(official)
+    return check
+
+
+class ExitScenariosInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    seccion: Literal["resultados", "supuestos"] = Field(default="resultados", description="'resultados' (exits_historico) o 'supuestos' (exits_supuestos)")
+    trimestre: Optional[str] = Field(default=None, description="Trimestre base 'AAAA-QN'. Si None, el último disponible en la pestaña")
+    escenario: Optional[Literal[1, 2, 3]] = Field(default=None, description="1 = sin extensión (2029), 2 = +1 año (2030), 3 = +2 años (2031). Si None, los tres")
+    nivel: Optional[Literal["fondo", "empresa"]] = Field(default=None, description="Solo para resultados: 'fondo' (total) o 'empresa' (detalle). Si None, ambos")
+    empresa: Optional[str] = Field(default=None, description="Empresa o alias (ej. 'Betterfly' o 'Minu')")
+    fecha_guardado: Optional[str] = Field(default=None, description="Solo para resultados: versión guardada 'AAAA-MM-DD'. Si None, la más reciente de cada trimestre y escenario")
+
+
+@mcp.tool(name="fund_get_exit_scenarios")
+def fund_get_exit_scenarios(params: ExitScenariosInput) -> str:
+    """Escenarios de exit del fondo SXF guardados al cierre de cada trimestre (valores
+    congelados, no se recalculan). Tres escenarios según la duración del fondo (LPA 2.6):
+    1 = sin extensión (fin 2029), 2 = +1 año (2030), 3 = +2 años (2031).
+
+    seccion='resultados' (pestaña exits_historico): por escenario, el total del fondo
+    (inversión, valor adj 2 del trimestre base, proceeds, MOIC, DPI y TVPI finales, gross IRR
+    y net IRR antes de carry) y el detalle por empresa (resultado exit o write-off, año de
+    exit, inversión, valor adj 2, proceeds y MOIC). Si un trimestre y escenario se guardó
+    varias veces, devuelve la versión más reciente salvo que se pida fecha_guardado.
+
+    seccion='supuestos' (pestaña exits_supuestos): por escenario y empresa, resultado, año de
+    exit, crecimiento anual de ARR, múltiplo de exit (vacío = múltiplo del sector), dilución
+    esperada y valor de exit de la compañía si se fijó a mano.
+
+    Returns:
+        str: JSON con {alcance, escenarios: [...], nota}.
+    """
+    official = None
+    companies = None
+    if params.empresa:
+        companies = load_companies()
+        official, sugg = resolve_company(params.empresa, companies)
+        if official is None:
+            # La pestaña de exits puede tener una empresa que no está en 'empresas'; se busca por nombre exacto.
+            official = params.empresa
+    is_company = company_matcher(official, companies or load_companies()) if official else None
+
+    tab = "exits_historico" if params.seccion == "resultados" else "exits_supuestos"
+    rows = read_keyed_table(tab, EXITS_HIST_COLS if params.seccion == "resultados" else EXITS_SUP_COLS)
+    if not rows:
+        return dumps({"error": f"La pestaña {tab} está vacía."})
+
+    trimestre = params.trimestre or max(r["trimestre"] for r in rows)
+    rows = [r for r in rows if r.get("trimestre") == trimestre]
+    if params.escenario is not None:
+        rows = [r for r in rows if r.get("escenario") == params.escenario]
+    if not rows:
+        disponibles = sorted({r["trimestre"] for r in read_keyed_table(tab, EXITS_HIST_COLS if params.seccion == "resultados" else EXITS_SUP_COLS)})
+        return dumps({"error": f"No hay datos en {tab} para el trimestre {trimestre}" + (f" y escenario {params.escenario}" if params.escenario else "") + ".",
+                      "trimestres_disponibles": disponibles})
+
+    alcance = {"trimestre": trimestre, "escenarios": sorted({int(r["escenario"]) for r in rows if "escenario" in r}),
+               "seccion": params.seccion}
+    escenarios_out = []
+
+    if params.seccion == "resultados":
+        alcance["nivel"] = params.nivel or "fondo y empresa"
+        if params.empresa:
+            alcance["empresa"] = official
+        for esc in alcance["escenarios"]:
+            sub = [r for r in rows if r.get("escenario") == esc]
+            versiones = sorted({r.get("fecha_guardado", "") for r in sub})
+            if params.fecha_guardado:
+                fecha = params.fecha_guardado
+                if fecha not in versiones:
+                    escenarios_out.append({"escenario": esc, "error": f"No hay versión guardada el {fecha}.", "versiones_disponibles": versiones})
+                    continue
+            else:
+                fecha = versiones[-1]
+            sub = [r for r in sub if r.get("fecha_guardado", "") == fecha]
+            anio_fin = next((r.get("anio_fin_fondo") for r in sub if r.get("anio_fin_fondo")), None)
+            item = {"escenario": esc, "descripcion": EXITS_DESC.get(anio_fin, f"Fin del fondo {anio_fin}"),
+                    "anio_fin_fondo": anio_fin, "fecha_guardado": fecha or None}
+            if len(versiones) > 1:
+                item["otras_versiones"] = [v for v in versiones if v != fecha]
+            if params.nivel in (None, "fondo"):
+                total = next((r for r in sub if norm(r.get("nivel", "")) == "fondo"), None)
+                if total:
+                    item["fondo"] = {k: total[k] for k in ("inversion", "valor_adj2", "proceeds", "moic", "dpi_final",
+                                                           "tvpi_final", "gross_irr", "net_irr", "comentario") if k in total}
+            if params.nivel in (None, "empresa"):
+                emp = [r for r in sub if norm(r.get("nivel", "")) == "empresa"]
+                if is_company:
+                    emp = [r for r in emp if is_company(r.get("empresa"))]
+                item["empresas"] = [{k: r[k] for k in ("empresa", "resultado", "anio_exit", "inversion", "valor_adj2",
+                                                       "proceeds", "moic", "comentario") if k in r} for r in emp]
+            escenarios_out.append(item)
+        nota = ("Valores congelados al cierre del trimestre; no se recalculan. Net IRR antes de carry y sin management fee "
+                "de la extensión. Montos en USD; porcentajes y múltiplos en decimales (0.103 = 10.3%, 2.56 = 2.56x).")
+    else:
+        if params.empresa:
+            alcance["empresa"] = official
+        for esc in alcance["escenarios"]:
+            sub = [r for r in rows if r.get("escenario") == esc]
+            if is_company:
+                sub = [r for r in sub if is_company(r.get("empresa"))]
+            escenarios_out.append({
+                "escenario": esc,
+                "descripcion": {1: EXITS_DESC[2029], 2: EXITS_DESC[2030], 3: EXITS_DESC[2031]}.get(esc),
+                "empresas": [{k: v for k, v in r.items() if k not in ("trimestre", "escenario")} for r in sub],
+            })
+        nota = ("Supuestos guardados al cierre del trimestre. multiplo_exit vacío = se usa el múltiplo del sector. "
+                "Porcentajes y múltiplos en decimales (0.75 = 75%, 7.0 = 7.0x).")
+
+    return dumps({"alcance": alcance, "escenarios": escenarios_out, "nota": nota})
 
 
 # ---------------------------------------------------------------------------
